@@ -1,0 +1,18 @@
+runtime	バージョン	モデル	量子化	decode TPS	TTFT (ms)	e2e TPS	DL量 (MB)	初回ロード (ms)	WebLLM比 decode	状態	備考
+WebLLM	0.2.85	SmolLM2-360M	q4f16	30.0	178	29.3		1,756	100%	OK	
+WebLLM	0.2.85	Qwen2.5-0.5B	q4f16	27.6	114	27.2		2,098	100%	OK	
+WebLLM	0.2.85	Qwen3.5-0.8B	q4f16	15.4	257	15.1		3,270	100%	OK	初回計測は10.5（シェーダ準備込み）
+ORT Web (Transformers.js)	4.3.0	SmolLM2-360M	q4	27.2	855	25.0	390	2,418	91%	OK	TTFTがWebLLMの約5倍
+ORT Web (Transformers.js)	4.3.0	Qwen2.5-0.5B	q4	8.1	855	7.9	793	5,196	29%	OK	q4変換が遅い
+ORT Web (Transformers.js)	4.3.0	Qwen3.5-0.8B	q4	12.0	958	11.5	570	2,974	78%	OK	Text-ONNX版
+LiteRT-LM	0.17.1	Gemma 4 E2B	-	14.2	422	14.0		63,024	-	OK	数百MB級の対応モデルなし
+wllama (WebGPU)	3.6.1	SmolLM2-360M	Q4_K_M	16.7	124	16.7	271	4,289	56%	OK	
+wllama (WebGPU)	3.6.1	Qwen2.5-0.5B	Q4_K_M	15.0	141	15.0	491	5,124	54%	出力破綻	「C C C …」の反復出力。速度は参考外
+wllama (WebGPU)	3.6.1	Qwen3.5-0.8B	Q4_0				563	24,879	0%	未計測	思考出力が別フィールドで計数されず
+											
+計測条件											
+環境: Chrome 155 / Linux / Intel iGPU (gen-12lp) / WebGPU / crossOriginIsolated=false											
+プロンプト共通・温度0、16トークンのウォームアップ後に256トークン生成×3回の中央値											
+数値はユーザー環境での実測（2026-10-08、計測ページ rev 7）。											
+WASM（CPU）構成はタブがクラッシュするため除外											
+DL量が空欄のものは計測ページで取得できなかった（WebLLM・LiteRT-LMはキャッシュ管理が内部）											

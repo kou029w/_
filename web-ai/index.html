@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>web-ai: Web LLM TPS benchmark</title>
+<script type="importmap">
+{
+  "imports": {
+    "onnxruntime-web/webgpu": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/ort.webgpu.bundle.min.mjs",
+    "onnxruntime-common": "https://cdn.jsdelivr.net/npm/onnxruntime-common@1.31.0-dev.20260911-2a43ec07e/dist/esm/index.js"
+  }
+}
+</script>
+<style>
+  body { font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; margin: 24px; color: #111; background: #fff; font-size: 14px; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  .note { color: #555; margin: 4px 0 12px; line-height: 1.6; }
+  #env { font-family: ui-monospace, monospace; font-size: 12px; color: #333; background: #f4f4f4; padding: 8px; border-radius: 6px; word-break: break-all; }
+  .controls { margin: 14px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  select { max-width: 560px; padding: 6px; }
+  button { padding: 6px 12px; cursor: pointer; }
+  #status { margin: 8px 0; font-weight: 600; min-height: 1.4em; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #fafafa; position: sticky; top: 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  details { margin-top: 16px; }
+  pre { background: #f7f7f7; padding: 10px; overflow: auto; max-height: 420px; font-size: 11px; }
+  @media (max-width: 720px) { body { margin: 16px; } table { display: block; overflow-x: auto; } }
+</style>
+</head>
+<body>
+<h1>Web LLM TPS ベンチマーク <small>rev 13</small></h1>
+<p class="note">
+  指標: decode TPS = 2トークン目以降の生成速度（tok/s）、TTFT = 1トークン目までの時間、e2e TPS = 生成トークン数 ÷ 全体時間。<br>
+  各構成で 16 トークンのウォームアップ後、256 トークン生成を 3 回行い中央値を表示。プロンプトと温度 0 は全構成共通。<br>
+  結果は localStorage に保存（この file:// ページの閲覧端末のみ）。詳細 JSON は下部の「詳細JSON」。
+</p>
+<div id="env">環境を取得中...</div>
+<div class="controls">
+  <select id="cfg"></select>
+  <button id="run">選択した構成を実行</button>
+  <button id="runAll">全構成を順次実行</button>
+  <button id="runMissing">未計測・失敗分のみ実行</button>
+  <button id="clear">結果クリア</button>
+  <button id="copy">JSONコピー</button>
+  <button id="dl">JSONダウンロード</button>
+</div>
+<div id="status"></div>
+<table>
+  <thead>
+    <tr>
+      <th>構成</th><th>backend</th><th>初回ロード</th><th>DL量</th>
+      <th>decode TPS</th><th>e2e TPS</th><th>TTFT</th><th>生成tok</th>
+      <th>各回 decode TPS</th><th>備考</th>
+    </tr>
+  </thead>
+  <tbody id="tbody"></tbody>
+</table>
+<details>
+  <summary>詳細JSON</summary>
+  <pre id="raw"></pre>
+</details>
+<script type="module">
+// web-ai benchmark harness: runtime adapters + TPS measurement.
+// All dependencies are pinned CDN ESM builds; the page runs from file:// without a server.
+
+export const PROMPT =
+  'Explain in detail how a transformer language model generates text one token at a time, ' +
+  'including the role of the KV cache and why decoding is slower per token than prefill.';
+export const WARMUP_TOKENS = 16;
+export const MAX_NEW_TOKENS = 256;
+export const MEASURED_RUNS = 3;
+
+const ALL_CONFIGS = [
+  { id: 'webllm-smollm2-360m-webgpu', runtime: 'webllm', backend: 'webgpu',
+    model: 'SmolLM2-360M-Instruct-q4f16_1-MLC', label: 'WebLLM / SmolLM2-360M q4f16' },
+  { id: 'webllm-qwen25-05b-webgpu', runtime: 'webllm', backend: 'webgpu',
+    model: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', label: 'WebLLM / Qwen2.5-0.5B q4f16' },
+  { id: 'webllm-qwen35-08b-webgpu', runtime: 'webllm', backend: 'webgpu',
+    model: 'Qwen3.5-0.8B-q4f16_1-MLC', label: 'WebLLM / Qwen3.5-0.8B q4f16' },
+  { id: 'ort-smollm2-360m-webgpu', runtime: 'transformers', backend: 'webgpu', dtype: 'q4',
+    model: 'HuggingFaceTB/SmolLM2-360M-Instruct', label: 'ONNX Runtime Web (Transformers.js) / SmolLM2-360M q4' },
+  { id: 'ort-smollm2-360m-wasm', runtime: 'transformers', backend: 'wasm', dtype: 'q4',
+    model: 'HuggingFaceTB/SmolLM2-360M-Instruct', label: 'ONNX Runtime Web (Transformers.js) / SmolLM2-360M q4' },
+  { id: 'ort-qwen25-05b-webgpu', runtime: 'transformers', backend: 'webgpu', dtype: 'q4',
+    model: 'onnx-community/Qwen2.5-0.5B-Instruct', label: 'ONNX Runtime Web (Transformers.js) / Qwen2.5-0.5B q4' },
+  { id: 'ort-qwen25-05b-wasm', runtime: 'transformers', backend: 'wasm', dtype: 'q4',
+    model: 'onnx-community/Qwen2.5-0.5B-Instruct', label: 'ONNX Runtime Web (Transformers.js) / Qwen2.5-0.5B q4' },
+  { id: 'ort-qwen35-08b-webgpu', runtime: 'transformers', backend: 'webgpu', dtype: 'q4',
+    model: 'onnx-community/Qwen3.5-0.8B-Text-ONNX', external_data: true,
+    label: 'ONNX Runtime Web (Transformers.js) / Qwen3.5-0.8B q4' },
+  { id: 'litertlm-gemma4-e2b-webgpu', runtime: 'litert-lm', backend: 'webgpu',
+    model: 'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it-gpu.litertlm',
+    label: 'LiteRT-LM (LiteRT.js系) / Gemma 4 E2B' },
+  { id: 'wllama-smollm2-360m-wasm', runtime: 'wllama', backend: 'wasm',
+    model: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf',
+    label: 'wllama (llama.cpp) / SmolLM2-360M Q4_K_M' },
+  { id: 'wllama-qwen25-05b-wasm', runtime: 'wllama', backend: 'wasm',
+    model: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    label: 'wllama (llama.cpp) / Qwen2.5-0.5B Q4_K_M' },
+  { id: 'wllama-smollm2-360m-webgpu', runtime: 'wllama', backend: 'webgpu',
+    model: 'https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/main/SmolLM2-360M-Instruct-Q4_K_M.gguf',
+    label: 'wllama (llama.cpp) / SmolLM2-360M Q4_K_M' },
+  { id: 'wllama-qwen25-05b-webgpu', runtime: 'wllama', backend: 'webgpu',
+    model: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    label: 'wllama (llama.cpp) / Qwen2.5-0.5B Q4_K_M' },
+  { id: 'wllama-qwen35-08b-webgpu', runtime: 'wllama', backend: 'webgpu',
+    model: 'https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_0.gguf',
+    label: 'wllama (llama.cpp) / Qwen3.5-0.8B Q4_0' },
+];
+// WASM (CPU) configs crash the tab on this machine; benchmark WebGPU only.
+export const CONFIGS = ALL_CONFIGS.filter((c) => c.backend === 'webgpu' && !c.skip);
+
+const LITERT_LM_VERSION = '0.17.1';
+const WEB_LLM_VERSION = '0.2.85';
+const TRANSFORMERS_VERSION = '4.3.0';
+const WLLAMA_VERSION = '3.6.1';
+
+const round = (v, d = 1) => (v == null || Number.isNaN(v) ? null : Math.round(v * 10 ** d) / 10 ** d);
+const median = (xs) => {
+  const v = xs.filter((x) => x != null).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
+
+// Each adapter: load(cfg, progressText) -> { generate(prompt, maxTokens, onToken) -> {tokens?, text, extra?}, dispose() }
+// onToken() is called once per generated token (or per streamed chunk when the runtime does not expose tokens).
+const adapters = {
+  webllm: async (cfg, progress) => {
+    const webllm = await import(`https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@${WEB_LLM_VERSION}/+esm`);
+    const engine = await webllm.CreateMLCEngine(cfg.model, {
+      initProgressCallback: (r) => progress(r.text),
+    });
+    return {
+      async generate(prompt, maxTokens, onToken) {
+        let text = '';
+        let usage = null;
+        const stream = await engine.chat.completions.create({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: maxTokens,
+          temperature: 0,
+          stream: true,
+          stream_options: { include_usage: true },
+        });
+        for await (const chunk of stream) {
+          const piece = chunk.choices[0]?.delta?.content;
+          if (piece) { text += piece; onToken(); }
+          if (chunk.usage) usage = chunk.usage;
+        }
+        const stats = await engine.runtimeStatsText();
+        return { tokens: usage?.completion_tokens, text, extra: { runtime_stats: stats } };
+      },
+      async dispose() { await engine.unload(); },
+    };
+  },
+
+  transformers: async (cfg, progress) => {
+    const tf = await import(`https://cdn.jsdelivr.net/npm/@huggingface/transformers@${TRANSFORMERS_VERSION}/dist/transformers.web.js`);
+    tf.env.allowLocalModels = false;
+    const files = new Map();
+    const cb = (e) => {
+      if (e?.file && typeof e.total === 'number') files.set(e.file, e.total);
+      if (e?.status === 'progress') progress(`${e.file} ${Math.round(e.progress)}%`);
+    };
+    const tokenizer = await tf.AutoTokenizer.from_pretrained(cfg.model, { progress_callback: cb });
+    const model = await tf.AutoModelForCausalLM.from_pretrained(cfg.model, {
+      dtype: cfg.dtype, device: cfg.backend, progress_callback: cb,
+      ...(cfg.external_data ? { use_external_data_format: true } : {}),
+    });
+    return {
+      download_bytes: () => [...files.values()].reduce((a, b) => a + b, 0),
+      async generate(prompt, maxTokens, onToken) {
+        const inputs = tokenizer.apply_chat_template([{ role: 'user', content: prompt }], {
+          add_generation_prompt: true, return_dict: true,
+        });
+        let text = '';
+        const streamer = new tf.TextStreamer(tokenizer, {
+          skip_prompt: true,
+          token_callback_function: (ids) => { for (let i = 0; i < ids.length; i++) onToken(); },
+          callback_function: (t) => { text += t; },
+        });
+        await model.generate({ ...inputs, max_new_tokens: maxTokens, do_sample: false, streamer });
+        return { text };
+      },
+      async dispose() { await model.dispose(); },
+    };
+  },
+
+  'litert-lm': async (cfg, progress) => {
+    const lm = await import(`https://cdn.jsdelivr.net/npm/@litert-lm/core@${LITERT_LM_VERSION}/+esm`);
+    // Wasm runtime is a page-wide singleton: reuse it across configs instead of loading twice.
+    await lm.getOrLoadGlobalLiteRtLm(`https://cdn.jsdelivr.net/npm/@litert-lm/core@${LITERT_LM_VERSION}/wasm/`);
+    progress('engine loading (model download included)');
+    const engine = await lm.Engine.create({
+      model: cfg.model,
+      backend: cfg.backend === 'webgpu' ? lm.Backend.GPU_ARTISAN : lm.Backend.CPU,
+      mainExecutorSettings: { maxNumTokens: 4096 },
+      benchmarkEnabled: true,
+    });
+    return {
+      async generate(prompt, maxTokens, onToken) {
+        const conv = await engine.createConversation({
+          sessionConfig: {
+            maxOutputTokens: maxTokens,
+            samplerParams: { type: lm.SamplerType.TOP_K, k: 1, temperature: 1.0 },
+          },
+        });
+        let text = '';
+        for await (const chunk of conv.sendMessageStreaming(prompt)) {
+          for (const item of chunk.content ?? []) {
+            if (item.type === 'text') { text += item.text; onToken(); }
+          }
+        }
+        const info = await conv.getBenchmarkInfo();
+        await conv.delete();
+        return {
+          tokens: info.lastDecodeTokenCount,
+          text,
+          extra: {
+            reported_decode_tps: round(info.lastDecodeTokensPerSecond),
+            reported_prefill_tps: round(info.lastPrefillTokensPerSecond),
+            reported_ttft_s: round(info.timeToFirstTokenInSecond, 3),
+          },
+        };
+      },
+      async dispose() { await engine.delete(); },
+    };
+  },
+
+  wllama: async (cfg, progress) => {
+    const { Wllama } = await import(`https://cdn.jsdelivr.net/npm/@wllama/wllama@${WLLAMA_VERSION}/esm/index.js`);
+    const wllama = new Wllama({
+      default: `https://cdn.jsdelivr.net/npm/@wllama/wllama@${WLLAMA_VERSION}/esm/wasm/wllama.wasm`,
+    });
+    let total = null;
+    await wllama.loadModelFromUrl(cfg.model, {
+      n_ctx: 2048,
+      // wllama >=3.1 offloads all layers to WebGPU by default; 0 forces pure WASM (CPU).
+      n_gpu_layers: cfg.backend === 'webgpu' ? 999 : 0,
+      progressCallback: ({ loaded, total: t }) => {
+        total = t;
+        progress(`GGUF ${Math.round((loaded / t) * 100)}%`);
+      },
+    });
+    const multithread = wllama.isMultithread();
+    return {
+      download_bytes: () => total,
+      extra_load: { multithread },
+      async generate(prompt, maxTokens, onToken) {
+        let text = '';
+        await wllama.createChatCompletion({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: maxTokens,
+          temperature: 0,
+          stream: true,
+          onData: (chunk) => {
+            const piece = chunk.choices?.[0]?.delta?.content;
+            if (piece) { text += piece; onToken(); }
+          },
+        });
+        return { text, extra: { multithread } };
+      },
+      async dispose() { await wllama.exit?.(); },
+    };
+  },
+};
+
+export async function collectEnv() {
+  const env = {
+    page_rev: 13,
+    user_agent: navigator.userAgent,
+    origin: location.origin,
+    secure_context: window.isSecureContext,
+    cross_origin_isolated: window.crossOriginIsolated,
+    hardware_concurrency: navigator.hardwareConcurrency,
+    webgpu: !!navigator.gpu,
+    gpu: null,
+  };
+  if (navigator.gpu) {
+    try {
+      const a = await navigator.gpu.requestAdapter();
+      const i = a?.info ?? {};
+      env.gpu = [i.vendor, i.architecture, i.device, i.description].filter(Boolean).join(' / ') || 'adapter ok';
+    } catch (e) {
+      env.gpu = `error: ${e.message}`;
+    }
+  }
+  return env;
+}
+
+// True when the output is mostly a repeated word (broken numerics or sampling).
+function isDegenerate(text) {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 20) return false;
+  return new Set(words).size / words.length < 0.15;
+}
+
+async function measure(runner, maxTokens) {
+  const stamps = [];
+  const start = performance.now();
+  const r = await runner.generate(PROMPT, maxTokens, () => stamps.push(performance.now()));
+  const end = performance.now();
+  const n = r.tokens ?? stamps.length;
+  const decodeSpan = stamps.length > 1 ? stamps[stamps.length - 1] - stamps[0] : null;
+  return {
+    tokens: n,
+    ttft_ms: round(stamps.length ? stamps[0] - start : null),
+    decode_tps: decodeSpan ? round((stamps.length - 1) / (decodeSpan / 1000)) : null,
+    e2e_tps: round(n / ((end - start) / 1000)),
+    total_ms: round(end - start),
+    ...(r.extra ?? {}),
+    degenerate: isDegenerate(r.text ?? ''),
+    sample: (r.text ?? '').replace(/\s+/g, ' ').slice(0, 160),
+  };
+}
+
+export async function runConfig(cfg, onStatus = () => {}) {
+  const env = await collectEnv();
+  const t0 = performance.now();
+  let progressText = '';
+  const runner = await adapters[cfg.runtime](cfg, (t) => { progressText = t; onStatus(t); });
+  const load_ms = round(performance.now() - t0, 0);
+  onStatus('warmup');
+  await measure(runner, WARMUP_TOKENS);
+  const runs = [];
+  for (let i = 0; i < MEASURED_RUNS; i++) {
+    onStatus(`measure ${i + 1}/${MEASURED_RUNS}`);
+    runs.push(await measure(runner, MAX_NEW_TOKENS));
+  }
+  const download_bytes = runner.download_bytes?.() ?? null;
+  const extra_load = runner.extra_load ?? null;
+  await runner.dispose?.();
+  return {
+    id: cfg.id,
+    label: cfg.label,
+    runtime: cfg.runtime,
+    backend: cfg.backend,
+    model: cfg.model,
+    dtype: cfg.dtype ?? null,
+    load_ms,
+    download_bytes,
+    extra_load,
+    summary: {
+      median_decode_tps: round(median(runs.map((r) => r.decode_tps))),
+      median_e2e_tps: round(median(runs.map((r) => r.e2e_tps))),
+      median_ttft_ms: round(median(runs.map((r) => r.ttft_ms))),
+      median_tokens: median(runs.map((r) => r.tokens)),
+    },
+    runs,
+    env,
+    finished_at: new Date().toISOString(),
+    last_progress: progressText,
+  };
+}
+// ---- UI ----
+const KEY = 'webai-bench-v1';
+const $ = (id) => document.getElementById(id);
+
+const loadResults = () => {
+  try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch { return []; }
+};
+const saveResults = (rs) => {
+  try { localStorage.setItem(KEY, JSON.stringify(rs)); } catch { /* storage unavailable: keep in memory only */ }
+};
+
+let results = loadResults();
+window.__webai = { status: 'idle', last: null };
+
+const setStatus = (s) => { $('status').textContent = s; window.__webai.status = s; };
+const fmt = (v, unit = '') => (v == null ? '-' : `${v}${unit}`);
+const mb = (b) => (b ? `${Math.round(b / 1e6)} MB` : '-');
+
+function renderEnv(env) {
+  const parts = [
+    `secure context: ${env.secure_context}`,
+    `crossOriginIsolated: ${env.cross_origin_isolated}`,
+    `CPU threads: ${env.hardware_concurrency}`,
+    `WebGPU: ${env.webgpu ? 'yes' : 'no'}`,
+    `GPU: ${env.gpu ?? '-'}`,
+    `origin: ${env.origin}`,
+  ];
+  $('env').textContent = parts.join('  |  ');
+}
+
+function renderTable() {
+  const tb = $('tbody');
+  tb.textContent = '';
+  for (const r of results.slice().reverse()) {
+    const tr = document.createElement('tr');
+    const s = r.summary ?? {};
+    const cells = r.error
+      ? [r.label, r.backend, '', '', '', '', '', '', `ERROR: ${String(r.error).split('\n')[0]}`]
+      : [
+          r.label,
+          r.backend,
+          fmt(r.load_ms, ' ms'),
+          mb(r.download_bytes),
+          fmt(s.median_decode_tps),
+          fmt(s.median_e2e_tps),
+          fmt(s.median_ttft_ms, ' ms'),
+          fmt(s.median_tokens),
+          (r.runs ?? []).map((x) => x.decode_tps).join(' / '),
+          [
+            r.extra_load?.multithread != null ? `multithread=${r.extra_load.multithread}` : '',
+            r.runs?.some((x) => x.degenerate) ? '出力破綻あり' : '',
+            r.runs?.[0]?.runtime_stats ?? '',
+            r.runs?.[0]?.reported_decode_tps != null ? `reported decode=${r.runs[0].reported_decode_tps}` : '',
+          ].filter(Boolean).join(' ; '),
+        ];
+    cells.forEach((c, i) => {
+      const td = document.createElement('td');
+      td.textContent = c;
+      if (i >= 2 && i <= 7) td.className = 'num';
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+  $('raw').textContent = JSON.stringify(results, null, 2);
+}
+
+async function runOne(cfg) {
+  setStatus(`${cfg.label} [${cfg.backend}]: 開始`);
+  let r;
+  try {
+    r = await runConfig(cfg, (t) => setStatus(`${cfg.label}: ${t}`));
+    setStatus(`完了: ${cfg.label}`);
+  } catch (e) {
+    r = {
+      id: cfg.id, label: cfg.label, runtime: cfg.runtime, backend: cfg.backend, model: cfg.model,
+      error: String(e?.stack || e), finished_at: new Date().toISOString(),
+    };
+    setStatus(`失敗: ${cfg.label} — ${e?.message ?? e}`);
+  }
+  results.push(r);
+  saveResults(results);
+  renderTable();
+  window.__webai.last = r;
+  return r;
+}
+
+async function runMany(cfgs) {
+  for (let i = 0; i < cfgs.length; i++) {
+    document.title = `(${i + 1}/${cfgs.length}) web-ai`;
+    await runOne(cfgs[i]);
+  }
+  document.title = '(完了) web-ai';
+  setStatus(`全 ${cfgs.length} 構成の実行が完了しました。JSONコピーできます。`);
+  window.__webai.status = 'alldone';
+}
+
+// ---- wiring ----
+for (const c of CONFIGS) {
+  const o = document.createElement('option');
+  o.value = c.id;
+  o.textContent = `${c.label} [${c.backend}]`;
+  $('cfg').appendChild(o);
+}
+
+$('run').onclick = () => runOne(CONFIGS.find((c) => c.id === $('cfg').value));
+$('runAll').onclick = () => runMany(CONFIGS);
+$('runMissing').onclick = () =>
+  runMany(CONFIGS.filter((c) => !results.some((r) => r.id === c.id && !r.error)));
+$('clear').onclick = () => { results = []; saveResults(results); renderTable(); };
+$('copy').onclick = () => navigator.clipboard.writeText(JSON.stringify(results, null, 2));
+$('dl').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' }));
+  a.download = `web-ai-results-${Date.now()}.json`;
+  a.click();
+};
+
+collectEnv().then(renderEnv);
+renderTable();
+
+// Automation hook: ?auto=<config id> or ?auto=all runs on load (used for per-config fresh page loads).
+const auto = new URLSearchParams(location.search).get('auto');
+if (auto === 'all') {
+  runMany(CONFIGS);
+} else if (auto) {
+  const cfg = CONFIGS.find((c) => c.id === auto);
+  if (cfg) runOne(cfg).then(() => { window.__webai.status = 'alldone'; });
+}
+</script>
+</body>
+</html>
