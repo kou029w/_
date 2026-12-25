@@ -1,12 +1,10 @@
 {
-  "name": "camera-example",
-  "version": "1.0.0",
-  "main": "index.js",
+  "private": true,
   "license": "MIT",
-  "dependencies": {
-    "serve": "^11.2.0"
-  },
   "scripts": {
-    "dev": "serve ."
+    "start": "serve ."
+  },
+  "devDependencies": {
+    "serve": "^14.2.6"
   }
 }

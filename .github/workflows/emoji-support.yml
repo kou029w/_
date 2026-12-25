@@ -10,6 +10,9 @@ on:
       - "!emoji-support/reports/**"
       - ".github/workflows/emoji-support.yml"
 
+permissions:
+  contents: read
+
 jobs:
   check:
     strategy:
@@ -23,8 +26,8 @@ jobs:
         shell: bash
         working-directory: emoji-support
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: npm install
@@ -43,7 +46,7 @@ jobs:
       - run: node check.mjs ${{ matrix.browser }} emoji-test.txt out
         env:
           PLATFORM_LABEL: ${{ matrix.os }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: emoji-${{ matrix.os }}-${{ matrix.browser }}
           path: emoji-support/out
@@ -53,17 +56,17 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: emoji-*
           path: emoji-support/out
       - run: node emoji-support/report.mjs emoji-support/out > report.md
       - run: cat report.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: report
           path: report.md
