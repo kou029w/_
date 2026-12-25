@@ -11,8 +11,8 @@ Web-based media capture application using modern browser APIs.
 ## Usage
 
 ```bash
-yarn install
-yarn start
+npm install
+npm start
 ```
 
 ## License
